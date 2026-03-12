@@ -11,14 +11,18 @@ from langchain_ollama import OllamaEmbeddings, ChatOllama
 from langchain_classic.retrievers import ContextualCompressionRetriever
 from langchain_community.document_compressors import FlashrankRerank
 from flashrank import Ranker
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate,PromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
+from langchain_classic.retrievers import MultiQueryRetriever
+from langchain_classic.chains import create_history_aware_retriever
+from langchain_core.messages import HumanMessage, AIMessage
 
 load_dotenv()
 
 # ====================== 1. VECTOR STORE PERSISTENCE LOGIC ======================
 PERSIST_DIRECTORY = "./chroma_db_v2"
+chat_history = []
 
 embeddings = OllamaEmbeddings(model="nomic-embed-text")
 
@@ -68,19 +72,65 @@ llm = ChatOllama(
 )
 
 # ====================== 3. RETRIEVER (Flashrank stays the same) ======================
+
+QUERY_PROMPT = PromptTemplate(
+    input_variables=["question"],
+    template="""
+You are a retrieval query generator.
+
+Generate 3 alternative search queries for the following question.
+
+Rules:
+- Do NOT change the meaning
+- Do NOT introduce new topics
+- Do NOT give the answer of question
+- Do NOT add any new charactor accept chat history
+- Keep the same entities
+- Focus strictly on the original question
+
+Original Question:
+{question}
+
+Output only the queries.
+"""
+)
 ranker = Ranker(model_name="ms-marco-MiniLM-L-12-v2", cache_dir="./flashrank_cache")
 compressor = FlashrankRerank(client=ranker, top_n=5)
 
 base_retriever = vectorstore.as_retriever(
     search_type="mmr",
-    search_kwargs={"k": 15, "fetch_k": 30}
+    search_kwargs={"k": 6, "fetch_k": 20}
 )
+
+multi_query_retriever = MultiQueryRetriever.from_llm(
+    retriever=base_retriever,
+    llm = llm,
+    prompt=QUERY_PROMPT
+)
+
+# print("multi query retriever", multi_query_retriever)
 
 retriever = ContextualCompressionRetriever(
     base_compressor=compressor,
-    base_retriever=base_retriever
+    base_retriever=multi_query_retriever
 )
 
+contextualize_q_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "Given the chat history and the latest user question, "
+     "rewrite the question so it can be understood without the chat history. "
+     "Do NOT answer the question."),
+
+    MessagesPlaceholder(variable_name="chat_history"),
+
+    ("human", "{input}")
+])
+
+history_aware_retriever = create_history_aware_retriever(
+    llm,
+    retriever,
+    contextualize_q_prompt
+)
 # ====================== 4. PHI-3 OPTIMIZED PROMPT & CHAIN ======================
 prompt_template = """<|system|>
 You are a precise question-answering assistant. 
@@ -91,7 +141,7 @@ If the exact information is not present, say "I don't know".
 Context:
 {context}
 
-Question: {question}
+Question: {input}
 
 <|assistant|>
 """
@@ -100,7 +150,8 @@ def format_docs(docs):
     return "\n\n".join(doc.page_content for doc in docs)
 
 rag_chain = (
-    {"context": retriever | format_docs, "question": RunnablePassthrough()}
+    # {"context": retriever | format_docs, "question": RunnablePassthrough()}
+    {"context": history_aware_retriever | format_docs, "input": RunnablePassthrough()}
     | ChatPromptTemplate.from_template(prompt_template)
     | llm
     | StrOutputParser()
@@ -114,8 +165,13 @@ while True:
         break
 
     print("\n--- Answering with local Phi-3... ---")
-    retriever_docs = retriever.invoke(query)
-    for i, doc in enumerate(retriever_docs):
-        print(f"Chunk {i+1} (score high): {doc.page_content}...")
-    answer = rag_chain.invoke(query)
-    print("Answer:", answer)
+    # retriever_docs = retriever.invoke(query)
+    # for i, doc in enumerate(retriever_docs):
+    #     print(f"Chunk {i+1} (score high): {doc.page_content}")
+    response = rag_chain.invoke({
+        "input":query,
+        "chat_history":chat_history
+    })
+    print("Answer:", response)
+    chat_history.append(HumanMessage(content=query))
+    chat_history.append(AIMessage(content=response))
